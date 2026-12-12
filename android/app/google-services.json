@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "988356231043",
+    "project_id": "watchlist-abhi-2026",
+    "storage_bucket": "watchlist-abhi-2026.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:988356231043:android:3dca40c6b79840dd7180b6",
+        "android_client_info": {
+          "package_name": "com.nandanabhi455.watchlist"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDg8zoTtaJ6-6d8adCHRJzNpbUMbplgzpk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

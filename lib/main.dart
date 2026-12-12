@@ -1,18 +1,20 @@
+import 'dart:io';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-import 'screens/login_screen.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'firebase_options.dart';
 import 'screens/home_screen.dart';
+import 'screens/login_screen.dart';
+import 'services/dns_service.dart';
 import 'services/storage_service.dart';
-import 'services/settings.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final supabaseUrl = await Settings.supabaseUrl;
-  final supabaseKey = await Settings.supabaseKey;
-  
-  await Supabase.initialize(
-    url: supabaseUrl,
-    publishableKey: supabaseKey,
+  await DnsService().init();
+  HttpOverrides.global = DnsHttpOverrides();
+
+  await Firebase.initializeApp(
+    options: DefaultFirebaseOptions.currentPlatform,
   );
   runApp(const MyApp());
 }
@@ -66,8 +68,13 @@ class _MyAppState extends State<MyApp> {
 
   @override
   Widget build(BuildContext context) {
+    final bool isDarkTheme = _themeMode == ThemeMode.dark ||
+        (_themeMode == ThemeMode.system &&
+            WidgetsBinding.instance.platformDispatcher.platformBrightness == Brightness.dark);
+
     return MaterialApp(
       title: 'Watchlist',
+      color: isDarkTheme ? const Color(0xFF000000) : const Color(0xFFFFFFFF),
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
@@ -91,46 +98,9 @@ class _MyAppState extends State<MyApp> {
           child: child!,
         );
       },
-      home: const StartupScreen(),
+      home: FirebaseAuth.instance.currentUser != null
+          ? const HomeScreen()
+          : const LoginScreen(),
     );
-  }
-}
-
-class StartupScreen extends StatefulWidget {
-  const StartupScreen({super.key});
-
-  @override
-  State<StartupScreen> createState() => _StartupScreenState();
-}
-
-class _StartupScreenState extends State<StartupScreen> {
-  final StorageService _storageService = StorageService();
-  bool? _isLoggedIn;
-
-  @override
-  void initState() {
-    super.initState();
-    _checkLoginStatus();
-  }
-
-  Future<void> _checkLoginStatus() async {
-    final status = await _storageService.isLoggedIn();
-    setState(() {
-      _isLoggedIn = status;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_isLoggedIn == null) {
-      return const Scaffold(
-        body: Center(
-          child: CircularProgressIndicator(
-            valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF2563EB)),
-          ),
-        ),
-      );
-    }
-    return _isLoggedIn! ? const HomeScreen() : const LoginScreen();
   }
 }

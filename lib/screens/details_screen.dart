@@ -423,7 +423,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                             crossAxisCount: 3,
                             crossAxisSpacing: 8,
                             mainAxisSpacing: 8,
-                            childAspectRatio: useTwoCols ? 2.0 : 2.2,
+                            childAspectRatio: useTwoCols ? 1.85 : 1.75,
                             children: [
                               _buildFactBlock('TMDB rating', '${rating.toStringAsFixed(1)} / 10'),
                               _buildFactBlock('Votes', '$votes'),
@@ -763,6 +763,8 @@ class _DetailsScreenState extends State<DetailsScreen> {
         children: [
           Text(
             label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 12,
               color: mutedTextColor,

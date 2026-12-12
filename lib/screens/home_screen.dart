@@ -1,15 +1,17 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:uuid/uuid.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/watchlist_item.dart';
 import '../services/api_service.dart';
+import '../services/dns_service.dart';
+import '../services/mnemonic_auth_service.dart';
 import '../services/storage_service.dart';
 import '../widgets/server_settings_dialog.dart';
-import 'login_screen.dart';
 import 'details_screen.dart';
+import 'login_screen.dart';
 import '../main.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -19,13 +21,14 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   final ApiService _apiService = ApiService();
   final StorageService _storageService = StorageService();
 
   late PageController _pageController;
+  late PageController _tabPageController;
   Timer? _carouselTimer;
   bool _userInteractedWithCarousel = false;
 
@@ -50,16 +53,113 @@ class _HomeScreenState extends State<HomeScreen> {
 
   WatchlistItem? _lastDeletedItem;
   Timer? _undoTimer;
+  Timer? _connectivityRetryTimer;
   bool _showUndoToast = false;
   final Set<String> _temporarilyDeletedIds = {};
+  final Map<String, GlobalKey> _watchlistItemKeys = {};
+  final ScrollController _watchlistScrollController = ScrollController();
+  final GlobalKey _watchlistScrollKey = GlobalKey();
+  bool _isDraggingWatchlist = false;
+  int _lastCrossedSlot = -1;
+  List<double> _slotMidpoints = [];
+  Timer? _autoScrollTimer;
+  double _lastDragPointerY = 0;
+
+  // Offline & Sync Status for Settings
+  bool _isOnlineStatus = true;
+  int _offlineCatalogCount = 0;
+  int _pendingSyncCount = 0;
+  String _lastCatalogSyncText = 'Never';
+  bool _isRefreshingOfflineStatus = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _pageController = PageController(viewportFraction: 0.92);
+    _tabPageController = PageController(initialPage: _currentIndex);
     _loadWatchlist();
     _initTrending();
     _initTrendingToday();
+    _apiService.refreshOfflineCatalog(onBatchSaved: _loadOfflineStatus);
+    _loadOfflineStatus();
+  }
+
+  Future<void> _handleSignOut() async {
+    _connectivityRetryTimer?.cancel();
+    await _storageService.clearLocalUserCache();
+    await MnemonicAuthService().signOut();
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (context) => const LoginScreen()),
+    );
+  }
+
+  Future<void> _loadOfflineStatus() async {
+    final online = await _hasInternet();
+    final catalogCount = await _storageService.getOfflineCatalogCount();
+    final pending = await _storageService.getPendingActions();
+    final lastUpdated = await _storageService.getOfflineCatalogLastUpdated();
+
+    String lastText = 'Never';
+    if (lastUpdated != null) {
+      final diff = DateTime.now().difference(lastUpdated);
+      if (diff.inMinutes < 1) {
+        lastText = 'Just now';
+      } else if (diff.inMinutes < 60) {
+        lastText = '${diff.inMinutes}m ago';
+      } else if (diff.inHours < 24) {
+        lastText = '${diff.inHours}h ago';
+      } else {
+        lastText = '${diff.inDays}d ago';
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _isOnlineStatus = online;
+        _offlineCatalogCount = catalogCount;
+        _pendingSyncCount = pending.length;
+        _lastCatalogSyncText = lastText;
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _performBackgroundSync();
+      _loadTrending(force: true);
+      _loadTrendingToday(force: true);
+      _apiService.refreshOfflineCatalog();
+    }
+  }
+
+  Future<bool> _hasInternet() async {
+    return DnsService().canReachTmdb();
+  }
+
+  void _scheduleRetryIfNeeded(bool hasPendingWork) {
+    if (!hasPendingWork) {
+      _connectivityRetryTimer?.cancel();
+      _connectivityRetryTimer = null;
+      return;
+    }
+    if (_connectivityRetryTimer?.isActive ?? false) return;
+    _connectivityRetryTimer = Timer.periodic(const Duration(seconds: 15), (timer) async {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (await _hasInternet()) {
+        timer.cancel();
+        _connectivityRetryTimer = null;
+        await _performBackgroundSync();
+        await _loadTrending(force: true);
+        await _loadTrendingToday(force: true);
+        await _apiService.refreshOfflineCatalog();
+      }
+    });
   }
 
   Future<void> _loadWatchlist({bool forceTrending = false}) async {
@@ -96,6 +196,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final list = await _apiService.fetchTrending();
     if (list.isNotEmpty) {
       await _storageService.saveCachedTrending(list);
+      _storageService.mergeIntoOfflineCatalog(list).catchError((_) {});
       setState(() {
         _trendingList = list;
         _hasFetchedTrendingThisSession = true;
@@ -160,6 +261,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final list = await _apiService.fetchTrendingToday();
     if (list.isNotEmpty) {
       await _storageService.saveCachedTrendingToday(list);
+      _storageService.mergeIntoOfflineCatalog(list).catchError((_) {});
       setState(() {
         _trendingTodayList = list;
         _hasFetchedTrendingTodayThisSession = true;
@@ -173,15 +275,6 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _handleLogout() async {
-    await _storageService.setLoggedIn(false);
-    if (mounted) {
-      Navigator.of(context).pushReplacement(
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
-      );
-    }
-  }
-
   Future<void> _performSearch() async {
     final query = _searchController.text.trim();
     if (query.isEmpty) {
@@ -192,25 +285,45 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-
     setState(() {
       _isSearching = true;
       _noticeMessage = '';
     });
 
     final results = await _apiService.searchMulti(query);
-
-    setState(() {
-      _isSearching = false;
-      if (results.isEmpty) {
-        _searchResults = [];
-        _noticeMessage = 'No results found';
-        _noticeType = 'error';
-      } else {
+    if (results.isNotEmpty) {
+      setState(() {
+        _isSearching = false;
         _searchResults = results.take(12).toList();
         _noticeMessage = 'Found ${_searchResults.length} result(s)';
         _noticeType = 'info';
-      }
+      });
+      return;
+    }
+
+    final online = await _hasInternet();
+    if (!online) {
+      final offlineResults = await _storageService.searchOfflineCatalog(query, limit: 12);
+      setState(() {
+        _isSearching = false;
+        if (offlineResults.isEmpty) {
+          _searchResults = [];
+          _noticeMessage = 'Offline mode: no cached match. Use "Add directly" above.';
+          _noticeType = 'info';
+        } else {
+          _searchResults = offlineResults;
+          _noticeMessage = 'Offline mode: showing ${offlineResults.length} cached result(s)';
+          _noticeType = 'info';
+        }
+      });
+      return;
+    }
+
+    setState(() {
+      _isSearching = false;
+      _searchResults = [];
+      _noticeMessage = 'No results found';
+      _noticeType = 'error';
     });
   }
 
@@ -326,11 +439,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pageController.dispose();
+    _tabPageController.dispose();
     _carouselTimer?.cancel();
     _searchController.dispose();
     _searchFocusNode.dispose();
     _undoTimer?.cancel();
+    _connectivityRetryTimer?.cancel();
+    _autoScrollTimer?.cancel();
+    _watchlistScrollController.dispose();
     if (_lastDeletedItem != null) {
       _storageService.deleteItem(_lastDeletedItem!.id);
     }
@@ -351,19 +469,16 @@ class _HomeScreenState extends State<HomeScreen> {
     final planCount = totalCount - watchedCount;
     final completion = totalCount > 0 ? ((watchedCount / totalCount) * 100).toInt() : 0;
 
-    // Filtered list (sorted newest first, reversing matches Flask[::-1])
-    final reversedWatchlist = visibleWatchlist.reversed.toList();
+    // Filtered list (ordered by user sort_order, with newly added items at top)
     final filteredItems = _statusFilter == 'all'
-        ? reversedWatchlist
-        : reversedWatchlist.where((x) => x.status == _statusFilter).toList();
+        ? visibleWatchlist
+        : visibleWatchlist.where((x) => x.status == _statusFilter).toList();
 
     return PopScope(
       canPop: _currentIndex == 0,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
-        setState(() {
-          _currentIndex = 0;
-        });
+        _switchToTab(0);
       },
       child: Scaffold(
         backgroundColor: Theme.of(context).scaffoldBackgroundColor,
@@ -374,8 +489,19 @@ class _HomeScreenState extends State<HomeScreen> {
               constraints: const BoxConstraints(maxWidth: 760),
               child: Stack(
                 children: [
-                  IndexedStack(
-                    index: _currentIndex,
+                  PageView(
+                    controller: _tabPageController,
+                    onPageChanged: (index) {
+                      if (index != 1) {
+                        FocusScope.of(context).unfocus();
+                      }
+                      if (index == 2) {
+                        _loadOfflineStatus();
+                      }
+                      setState(() {
+                        _currentIndex = index;
+                      });
+                    },
                     children: [
                       _buildWatchlistTab(filteredItems, totalCount, planCount, watchedCount, completion),
                       _buildSearchTab(),
@@ -426,6 +552,27 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _switchToTab(int index) {
+    if (index == 1 && _currentIndex == 1) {
+      _searchFocusNode.requestFocus();
+    } else if (index != 1) {
+      FocusScope.of(context).unfocus();
+    }
+    if (index == 2) {
+      _loadOfflineStatus();
+    }
+    if (_tabPageController.hasClients) {
+      _tabPageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      );
+    }
+    setState(() {
+      _currentIndex = index;
+    });
+  }
+
   Widget _buildCustomTabItem(int index, IconData icon) {
     final bool isSelected = _currentIndex == index;
     final bool isDark = Theme.of(context).brightness == Brightness.dark;
@@ -433,14 +580,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return Expanded(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () {
-          if (index == 1 && _currentIndex == 1) {
-            _searchFocusNode.requestFocus();
-          }
-          setState(() {
-            _currentIndex = index;
-          });
-        },
+        onTap: () => _switchToTab(index),
         child: Center(
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 200),
@@ -772,6 +912,141 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  void _onReorderWatchlist(List<WatchlistItem> displayedItems, int oldIndex, int newIndex) {
+    if (oldIndex == newIndex) return;
+    if (newIndex > oldIndex) newIndex--;
+
+    final reorderedDisplayed = List<WatchlistItem>.from(displayedItems);
+    final moved = reorderedDisplayed.removeAt(oldIndex);
+    reorderedDisplayed.insert(newIndex, moved);
+
+    final displayedIds = displayedItems.map((e) => e.id).toSet();
+    final fullList = List<WatchlistItem>.from(_watchlist);
+    int displayPtr = 0;
+    for (int i = 0; i < fullList.length; i++) {
+      if (displayedIds.contains(fullList[i].id)) {
+        fullList[i] = reorderedDisplayed[displayPtr++];
+      }
+    }
+
+    final updated = <WatchlistItem>[
+      for (int i = 0; i < fullList.length; i++) fullList[i].copyWith(sortOrder: i),
+    ];
+
+    setState(() {
+      _watchlist = updated;
+    });
+    _storageService.saveWatchlistOrder(updated);
+  }
+
+  void _onWatchlistDragStart(List<WatchlistItem> items, int index) {
+    HapticFeedback.mediumImpact();
+    final midpoints = <double>[];
+    for (final item in items) {
+      final ctx = _watchlistItemKeys[item.id]?.currentContext;
+      final box = ctx?.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        final topLeft = box.localToGlobal(Offset.zero);
+        midpoints.add(topLeft.dy + box.size.height / 2);
+      }
+    }
+    _slotMidpoints = midpoints.length == items.length ? midpoints : [];
+    _lastCrossedSlot = index;
+    _isDraggingWatchlist = true;
+  }
+
+  void _onWatchlistPointerMove(double pointerY) {
+    if (!_isDraggingWatchlist) return;
+    _lastDragPointerY = pointerY;
+    _checkSlotCrossing(pointerY);
+    _updateAutoScroll();
+  }
+
+  void _checkSlotCrossing(double pointerY) {
+    if (_slotMidpoints.isEmpty) return;
+
+    int closestSlot = 0;
+    double bestDist = (pointerY - _slotMidpoints[0]).abs();
+    for (int i = 1; i < _slotMidpoints.length; i++) {
+      final dist = (pointerY - _slotMidpoints[i]).abs();
+      if (dist < bestDist) {
+        bestDist = dist;
+        closestSlot = i;
+      }
+    }
+
+    if (closestSlot != _lastCrossedSlot) {
+      _lastCrossedSlot = closestSlot;
+      HapticFeedback.selectionClick();
+    }
+  }
+
+  double _computeAutoScrollStep() {
+    if (!_isDraggingWatchlist || !_watchlistScrollController.hasClients) return 0;
+    final ctx = _watchlistScrollKey.currentContext;
+    final box = ctx?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return 0;
+
+    final topLeft = box.localToGlobal(Offset.zero);
+    final viewportTop = topLeft.dy;
+    final viewportBottom = viewportTop + box.size.height;
+    const double edgeZone = 110.0;
+    const double minStep = 4.0;
+    const double maxStep = 14.0;
+
+    if (_lastDragPointerY < viewportTop + edgeZone) {
+      final factor = ((viewportTop + edgeZone - _lastDragPointerY) / edgeZone).clamp(0.0, 1.0);
+      return -(minStep + (maxStep - minStep) * factor);
+    } else if (_lastDragPointerY > viewportBottom - edgeZone) {
+      final factor = ((_lastDragPointerY - (viewportBottom - edgeZone)) / edgeZone).clamp(0.0, 1.0);
+      return minStep + (maxStep - minStep) * factor;
+    }
+    return 0;
+  }
+
+  void _updateAutoScroll() {
+    final step = _computeAutoScrollStep();
+    if (step == 0) {
+      _autoScrollTimer?.cancel();
+      _autoScrollTimer = null;
+      return;
+    }
+    if (_autoScrollTimer?.isActive ?? false) return;
+
+    _autoScrollTimer = Timer.periodic(const Duration(milliseconds: 16), (timer) {
+      if (!mounted || !_isDraggingWatchlist || !_watchlistScrollController.hasClients) {
+        timer.cancel();
+        _autoScrollTimer = null;
+        return;
+      }
+      final currentStep = _computeAutoScrollStep();
+      if (currentStep == 0) {
+        timer.cancel();
+        _autoScrollTimer = null;
+        return;
+      }
+      final pos = _watchlistScrollController.position;
+      final currentOffset = pos.pixels;
+      final nextOffset = (currentOffset + currentStep).clamp(0.0, pos.maxScrollExtent);
+      final delta = nextOffset - currentOffset;
+      if (delta.abs() < 0.1) return;
+
+      _watchlistScrollController.jumpTo(nextOffset);
+      for (int i = 0; i < _slotMidpoints.length; i++) {
+        _slotMidpoints[i] -= delta;
+      }
+      _checkSlotCrossing(_lastDragPointerY);
+    });
+  }
+
+  void _onWatchlistDragEnd() {
+    _isDraggingWatchlist = false;
+    _lastCrossedSlot = -1;
+    _slotMidpoints = [];
+    _autoScrollTimer?.cancel();
+    _autoScrollTimer = null;
+  }
+
   Widget _buildWatchlistSection(List<WatchlistItem> items) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final primaryTextColor = isDark ? const Color(0xFFF8FAFC) : const Color(0xFF18212F);
@@ -847,44 +1122,88 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           )
         else
-          ListView.separated(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            itemCount: items.length,
-            separatorBuilder: (context, index) => const SizedBox(height: 10),
-            itemBuilder: (context, index) {
-              final item = items[index];
-
-              return InkWell(
-                onTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (context) => DetailsScreen(
-                        mediaType: item.mediaType,
-                        tmdbId: item.tmdbId,
-                        watchlistId: item.id,
+          Listener(
+            onPointerMove: (event) => _onWatchlistPointerMove(event.position.dy),
+            onPointerUp: (_) => _onWatchlistDragEnd(),
+            onPointerCancel: (_) => _onWatchlistDragEnd(),
+            child: ReorderableListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              buildDefaultDragHandles: false,
+              itemCount: items.length,
+              onReorderStart: (index) => _onWatchlistDragStart(items, index),
+              onReorderEnd: (_) => _onWatchlistDragEnd(),
+              onReorder: (oldIndex, newIndex) => _onReorderWatchlist(items, oldIndex, newIndex),
+              proxyDecorator: (child, index, animation) {
+                return AnimatedBuilder(
+                  animation: animation,
+                  child: RepaintBoundary(child: child),
+                  builder: (context, animChild) {
+                    final t = Curves.easeOutCubic.transform(animation.value);
+                    return Transform.scale(
+                      scale: 1.0 + 0.03 * t,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: (isDark ? 0.55 : 0.16) * t),
+                              blurRadius: 22 * t,
+                              spreadRadius: 2 * t,
+                              offset: Offset.zero,
+                            ),
+                          ],
+                        ),
+                        child: Material(
+                          color: Colors.transparent,
+                          child: animChild,
+                        ),
                       ),
-                    ),
-                  ).then((_) => _loadWatchlist());
-                },
-                borderRadius: BorderRadius.circular(12),
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 112),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: cardBgColor,
-                    border: Border.all(color: cardBorderColor),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: SizedBox(
-                            width: 62,
-                            child: CachedNetworkImage(
+                    );
+                  },
+                );
+              },
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final itemKey = _watchlistItemKeys.putIfAbsent(item.id, () => GlobalKey());
+
+                return ReorderableDelayedDragStartListener(
+                  key: ValueKey(item.id),
+                  index: index,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    child: RepaintBoundary(
+                      child: InkWell(
+                        onTap: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (context) => DetailsScreen(
+                                mediaType: item.mediaType,
+                                tmdbId: item.tmdbId,
+                                watchlistId: item.id,
+                              ),
+                            ),
+                          ).then((_) => _loadWatchlist());
+                        },
+                        borderRadius: BorderRadius.circular(12),
+                        child: Container(
+                          key: itemKey,
+                          constraints: const BoxConstraints(minHeight: 112),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: cardBgColor,
+                            border: Border.all(color: cardBorderColor),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: SizedBox(
+                                  width: 62,
+                                  height: 92,
+                                  child: CachedNetworkImage(
                               imageUrl: item.poster,
                               fit: BoxFit.cover,
                               placeholder: (context, url) => Container(
@@ -1006,8 +1325,11 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                 ),
+                  ),
+                ),
               );
             },
+            ),
           ),
       ],
     );
@@ -1060,6 +1382,8 @@ class _HomeScreenState extends State<HomeScreen> {
       backgroundColor: cardBgColor,
       onRefresh: () => _loadWatchlist(forceTrending: true),
       child: SingleChildScrollView(
+        key: _watchlistScrollKey,
+        controller: _watchlistScrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 28),
@@ -1165,7 +1489,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           child: TextField(
                             controller: _searchController,
                             focusNode: _searchFocusNode,
-                            onChanged: (_) {},
+                            onChanged: _onSearchTextChanged,
                             style: TextStyle(color: primaryTextColor, fontSize: 13),
                             decoration: InputDecoration(
                               hintText: 'Search movie or TV show',
@@ -1342,7 +1666,115 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 24),
 
-            // Supabase Account Details Card
+            // Offline & Cache Status Card
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: cardBgColor,
+                border: Border.all(color: cardBorderColor),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            _isOnlineStatus ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+                            color: _isOnlineStatus ? const Color(0xFF2563EB) : mutedTextColor,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            'Offline & Cache Status',
+                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: primaryTextColor),
+                          ),
+                        ],
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: isDark ? const Color(0xFF1E293B) : const Color(0xFFEFF6FF),
+                          border: Border.all(
+                            color: _isOnlineStatus
+                                ? const Color(0xFF2563EB)
+                                : cardBorderColor,
+                          ),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          _isOnlineStatus ? 'Online' : 'Offline',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: _isOnlineStatus ? const Color(0xFF2563EB) : mutedTextColor,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  _buildStatusRow('Cached TMDB Titles', '$_offlineCatalogCount titles', primaryTextColor, mutedTextColor),
+                  const SizedBox(height: 8),
+                  _buildStatusRow('Last Catalog Sync', _lastCatalogSyncText, primaryTextColor, mutedTextColor),
+                  const SizedBox(height: 8),
+                  _buildStatusRow(
+                    'Pending Cloud Sync',
+                    _pendingSyncCount == 0 ? 'All synced' : '$_pendingSyncCount pending',
+                    _pendingSyncCount == 0 ? primaryTextColor : const Color(0xFF2563EB),
+                    mutedTextColor,
+                  ),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _isRefreshingOfflineStatus
+                          ? null
+                          : () async {
+                              setState(() {
+                                _isRefreshingOfflineStatus = true;
+                              });
+                              await _performBackgroundSync();
+                              await _loadTrending(force: true);
+                              await _loadTrendingToday(force: true);
+                              await _apiService.refreshOfflineCatalog(
+                                force: true,
+                                onBatchSaved: _loadOfflineStatus,
+                              );
+                              await _loadOfflineStatus();
+                              if (mounted) {
+                                setState(() {
+                                  _isRefreshingOfflineStatus = false;
+                                });
+                              }
+                            },
+                      icon: _isRefreshingOfflineStatus
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.sync_rounded, size: 18),
+                      label: Text(
+                        _isRefreshingOfflineStatus ? 'Syncing...' : 'Sync & Refresh Cache',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        side: BorderSide(color: isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1), width: 1.2),
+                        foregroundColor: primaryTextColor,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
+            // Custom DNS Card
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
@@ -1355,35 +1787,34 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   Row(
                     children: [
-                      const Icon(Icons.cloud_done_rounded, color: Color(0xFF2563EB)),
+                      const Icon(Icons.dns_rounded, color: Color(0xFF2563EB)),
                       const SizedBox(width: 8),
                       Text(
-                        'Supabase Connection',
+                        'Custom DNS',
                         style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: primaryTextColor),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   Text(
-                    'Connected User:',
-                    style: TextStyle(fontSize: 13, color: mutedTextColor),
+                    'Active: ${DnsService().displayLabel}',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: primaryTextColor),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 4),
                   Text(
-                    Supabase.instance.client.auth.currentUser?.email ?? 'Offline Cache / Not Logged In',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: primaryTextColor),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    'Syncing watchlist automatically to custom Supabase tables.',
+                    'Use a DoH preset or custom DNS if TMDB is unreachable on your default carrier DNS.',
                     style: TextStyle(fontSize: 13, color: mutedTextColor),
                   ),
                   const SizedBox(height: 16),
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton(
-                      onPressed: () => showSupabaseSettingsDialog(context, () {
-                        setState(() {});
+                      onPressed: () => showDnsSettingsDialog(context, () async {
+                        await _loadOfflineStatus();
+                        await _loadTrending(force: true);
+                        await _loadTrendingToday(force: true);
+                        await _apiService.refreshOfflineCatalog();
+                        if (mounted) setState(() {});
                       }),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: const Color(0xFF2563EB),
@@ -1393,7 +1824,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         elevation: 0,
                       ),
                       child: const Text(
-                        'Configure Supabase Keys',
+                        'Configure DNS',
                         style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                       ),
                     ),
@@ -1508,7 +1939,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 16),
 
-            // Account Actions Card
+            // Account Card
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
@@ -1521,41 +1952,34 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   Row(
                     children: [
-                      Icon(Icons.account_circle_rounded, color: mutedTextColor),
+                      const Icon(Icons.key_rounded, color: Color(0xFF2563EB)),
                       const SizedBox(width: 8),
                       Text(
-                        'Account Actions',
+                        'Account',
                         style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: primaryTextColor),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Account ID: ${(MnemonicAuthService().currentUser?.uid ?? '').isNotEmpty ? MnemonicAuthService().currentUser!.uid.substring(0, 8) : 'Unknown'}',
+                    style: TextStyle(fontSize: 13, color: mutedTextColor),
+                  ),
+                  const SizedBox(height: 14),
                   SizedBox(
                     width: double.infinity,
                     child: OutlinedButton.icon(
-                      onPressed: _handleLogout,
-                      icon: Icon(
-                        Icons.logout_rounded,
-                        color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFFC73535),
-                      ),
-                      label: Text(
-                        'Logout',
-                        style: TextStyle(
-                          color: isDark ? const Color(0xFFFCA5A5) : const Color(0xFFC73535),
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14,
-                        ),
+                      onPressed: _handleSignOut,
+                      icon: const Icon(Icons.logout_rounded, size: 18),
+                      label: const Text(
+                        'Sign Out / Switch Phrase',
+                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                       ),
                       style: OutlinedButton.styleFrom(
-                        side: BorderSide(
-                          color: isDark ? const Color(0xFF7F1D1D) : const Color(0xFFEDC7C7),
-                          width: 1.2,
-                        ),
-                        backgroundColor: isDark
-                            ? const Color(0xFF450A0A).withValues(alpha: 0.4)
-                            : const Color(0xFFFFE8E8),
+                        side: BorderSide(color: isDark ? const Color(0xFF334155) : const Color(0xFFCBD5E1), width: 1.2),
+                        foregroundColor: primaryTextColor,
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
                       ),
                     ),
                   ),
@@ -1566,6 +1990,26 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
     );
+  }
+
+  Widget _buildStatusRow(String label, String value, Color valueColor, Color labelColor) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          label,
+          style: TextStyle(fontSize: 13, color: labelColor),
+        ),
+        Text(
+          value,
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: valueColor),
+        ),
+      ],
+    );
+  }
+
+  void _onSearchTextChanged(String text) {
+    setState(() {});
   }
 
   Future<void> _addDirectlyByName(String name) async {
@@ -1589,8 +2033,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _searchController.clear();
       _searchResults = [];
       _noticeMessage = '';
-      _currentIndex = 0; // Go to watchlist tab to see the item
     });
+    _switchToTab(0); // Go to watchlist tab to see the item
 
     await _loadWatchlist();
 
@@ -1650,10 +2094,31 @@ class _HomeScreenState extends State<HomeScreen> {
 
       // Final load of fully synced/enriched database list
       final finalList = await _storageService.loadWatchlist();
-      setState(() {
-        _watchlist = finalList;
-      });
-    } catch (_) {}
+      if (mounted) {
+        setState(() {
+          _watchlist = finalList;
+        });
+      }
+
+      // Pre-cache TMDB details for watchlist items so DetailsScreen works offline
+      int cachedNow = 0;
+      for (final item in finalList) {
+        if (cachedNow >= 5) break;
+        if (item.mediaType.isNotEmpty && item.tmdbId.isNotEmpty) {
+          final existing = await _storageService.getCachedDetails(item.mediaType, item.tmdbId);
+          if (existing == null) {
+            await _apiService.fetchDetails(item.mediaType, item.tmdbId);
+            cachedNow++;
+          }
+        }
+      }
+
+      final remainingActions = await _storageService.getPendingActions();
+      final hasUnenriched = finalList.any((item) => item.tmdbId.isEmpty);
+      _scheduleRetryIfNeeded(remainingActions.isNotEmpty || hasUnenriched);
+    } catch (_) {
+      _scheduleRetryIfNeeded(true);
+    }
 
     _isSyncing = false;
   }

@@ -29,44 +29,4 @@ class Settings {
       await prefs.setString(_apiKeyPref, newKey.trim());
     }
   }
-
-  // Supabase Shared Preferences Keys
-  static const _supabaseUrlPref = 'supabase_url';
-  static const _supabaseKeyPref = 'supabase_anon_key';
-
-  // Default Fallbacks
-  static const String _defaultSupabaseUrl = 'https://iqprkbrjcgdqqsmwpwlo.supabase.co';
-  static const String _defaultSupabaseKey = 'sb_publishable_tBgaGVED0LPdIgoPWlCpZg_ZKc0rYrN';
-
-  /// Retrieves the current Supabase URL.
-  static Future<String> get supabaseUrl async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_supabaseUrlPref) ?? _defaultSupabaseUrl;
-  }
-
-  /// Saves a custom Supabase URL.
-  static Future<void> setSupabaseUrl(String newUrl) async {
-    final prefs = await SharedPreferences.getInstance();
-    if (newUrl.trim().isEmpty) {
-      await prefs.remove(_supabaseUrlPref);
-    } else {
-      await prefs.setString(_supabaseUrlPref, newUrl.trim());
-    }
-  }
-
-  /// Retrieves the current Supabase Anon/Publishable Key.
-  static Future<String> get supabaseKey async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_supabaseKeyPref) ?? _defaultSupabaseKey;
-  }
-
-  /// Saves a custom Supabase Anon/Publishable Key.
-  static Future<void> setSupabaseKey(String newKey) async {
-    final prefs = await SharedPreferences.getInstance();
-    if (newKey.trim().isEmpty) {
-      await prefs.remove(_supabaseKeyPref);
-    } else {
-      await prefs.setString(_supabaseKeyPref, newKey.trim());
-    }
-  }
 }

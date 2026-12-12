@@ -6,6 +6,7 @@ class WatchlistItem {
   final String status; // "plan" or "watched"
   final String mediaType; // "movie" or "tv"
   final String tmdbId;
+  final int? sortOrder;
 
   WatchlistItem({
     required this.id,
@@ -15,6 +16,7 @@ class WatchlistItem {
     required this.status,
     required this.mediaType,
     required this.tmdbId,
+    this.sortOrder,
   });
 
   WatchlistItem copyWith({
@@ -25,6 +27,7 @@ class WatchlistItem {
     String? status,
     String? mediaType,
     String? tmdbId,
+    int? sortOrder,
   }) {
     return WatchlistItem(
       id: id ?? this.id,
@@ -34,6 +37,7 @@ class WatchlistItem {
       status: status ?? this.status,
       mediaType: mediaType ?? this.mediaType,
       tmdbId: tmdbId ?? this.tmdbId,
+      sortOrder: sortOrder ?? this.sortOrder,
     );
   }
 
@@ -46,6 +50,7 @@ class WatchlistItem {
       status: json['status'] ?? 'plan',
       mediaType: json['media_type'] ?? '',
       tmdbId: json['tmdb_id']?.toString() ?? '',
+      sortOrder: json['sort_order'] is num ? (json['sort_order'] as num).toInt() : null,
     );
   }
 
@@ -58,6 +63,7 @@ class WatchlistItem {
       'status': status,
       'media_type': mediaType,
       'tmdb_id': tmdbId,
+      if (sortOrder != null) 'sort_order': sortOrder,
     };
   }
 }
